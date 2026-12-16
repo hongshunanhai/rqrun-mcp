@@ -13,7 +13,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macOS 从矩阵里去掉：两次实测 job 排队 15 分钟后被取消、从未分配 runner
+        # （runner_name 为空，零 step）。macOS 由本机 scripts/preflight.sh 覆盖。
+        os: [ubuntu-latest]
         python: ["3.12"]
 
     steps:
@@ -22,6 +24,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.5"
 
       - name: 静态检查（脚本 / Python / JSON / TOML / SVG）
         run: |
@@ -39,7 +45,7 @@ jobs:
           import re
           shell_bad = re.findall(r"\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7f]",
                                  pathlib.Path("install.sh").read_text(encoding="utf-8"))
-          assert not shell_bad, f"变量后紧跟非 ASCII 字符，请改用 ${{VAR}}：{shell_bad[:5]}"
+          assert not shell_bad, "变量后紧跟非 ASCII 字符，请改用 ${VAR}：" f"{shell_bad[:5]}"
 
           files = (
               glob.glob("examples/*.json")
@@ -53,14 +59,27 @@ jobs:
           print(f"静态检查通过：{len(files)} 个 JSON + TOML + SVG")
           PY
 
-      - name: 安装依赖
+      - name: 安装依赖（uv）
         run: |
+          # 用 python -m venv 而不是 uv venv：install.sh 自身依赖 venv 里的 pip，
+          # 安装器冒烟测试要在这同一个 .venv 上跑。
           python -m venv .venv
-          ./.venv/bin/python -m pip install --quiet --upgrade pip
-          ./.venv/bin/python -m pip install --quiet -r requirements.txt
+          uv pip install --python .venv/bin/python -r requirements-dev.txt
 
-      - name: 单元测试（纯逻辑，不联网）
-        run: ./.venv/bin/python scripts/unit_tests.py
+      - name: 依赖审计
+        run: ./.venv/bin/pip-audit -r requirements.txt
+
+      - name: ruff check
+        run: ./.venv/bin/ruff check
+
+      - name: mypy
+        run: ./.venv/bin/mypy rq_mcp.py scripts
+
+      - name: pytest --cov
+        run: ./.venv/bin/pytest --cov=rq_mcp --cov=scripts --cov-report=term
+
+      - name: coverage report
+        run: ./.venv/bin/coverage report
 
       - name: MCP 协议冒烟测试
         run: ./.venv/bin/python scripts/smoke_test.py

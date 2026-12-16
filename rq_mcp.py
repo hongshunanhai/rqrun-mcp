@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """RQrun MCP Server —— 让 AI 直接读取你的 RQrun 训练数据。
 
 用法:
@@ -18,21 +17,21 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import shutil
-import socket
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import NamedTuple
 
 BASE = "https://rq.run"
 API = BASE + "/dc/api"
@@ -45,12 +44,14 @@ UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
 
 SPORT = {"1": "跑步", "2": "游泳", "3": "骑行", "5": "力量", "9": "徒步", "99": "其它"}
 SPORT_ID = {"run": "1", "swim": "2", "ride": "3", "strength": "5", "hike": "9"}
+# 低于这个速度（km/h）视为停顿/无效点，配速与流数据统计都跳过
+MIN_SPEED_KMH = 0.3
 
 
 # --------------------------------------------------------------------------
 # 异常
 # --------------------------------------------------------------------------
-class AuthRequired(RuntimeError):
+class AuthRequiredError(RuntimeError):
     def __init__(self, msg="尚未登录或登录已过期"):
         super().__init__(f"{msg}。请在终端运行:  python3 rq_mcp.py login")
 
@@ -84,10 +85,8 @@ def save_cookie(cookie: str) -> None:
 
 def clear_cookie() -> None:
     for p in (SESSION,):
-        try:
+        with contextlib.suppress(FileNotFoundError):
             p.unlink()
-        except FileNotFoundError:
-            pass
 
 
 # --------------------------------------------------------------------------
@@ -97,7 +96,7 @@ def api(action: str, **params):
     """调用 RQrun 网关。action 形如 'User/Record/get_list'。"""
     ck = load_cookie()
     if not ck:
-        raise AuthRequired()
+        raise AuthRequiredError()
     q = {"_": action}
     for k, v in params.items():
         if v is None or v == "":
@@ -115,7 +114,7 @@ def api(action: str, **params):
         raise RQError(f"网络请求失败: {e}") from e
     st = body.get("status")
     if st in (401, 403):
-        raise AuthRequired("登录已过期")
+        raise AuthRequiredError("登录已过期")
     if st != 0:
         raise RQError(body.get("error") or f"接口返回 status={st}")
     return body.get("data")
@@ -125,12 +124,12 @@ def api_html(path: str) -> str:
     """抓取服务端渲染的页面（RQ币余额等只在 HTML 里）。"""
     ck = load_cookie()
     if not ck:
-        raise AuthRequired()
+        raise AuthRequiredError()
     req = urllib.request.Request(BASE + path, headers={"Cookie": ck, "User-Agent": UA})
     with urllib.request.urlopen(req, timeout=30) as r:
         html = r.read().decode("utf-8", "replace")
     if "login.html" in r.geturl() or "登录/注册" in html[:4000]:
-        raise AuthRequired("登录已过期")
+        raise AuthRequiredError("登录已过期")
     return html
 
 
@@ -143,7 +142,7 @@ def pace_str(speed_kmh) -> str | None:
         s = float(speed_kmh)
     except (TypeError, ValueError):
         return None
-    if s <= 0.3:
+    if s <= MIN_SPEED_KMH:
         return None
     sec = int(round(3600 / s))
     return f"{sec // 60}'{sec % 60:02d}\""
@@ -274,10 +273,8 @@ class CDP:
         return r.get("result", {}).get("value")
 
     def close(self):
-        try:
+        with contextlib.suppress(Exception):
             self.ws.close()
-        except Exception:
-            pass
 
 
 def _cookie_valid(cookie: str) -> bool:
@@ -332,10 +329,8 @@ def do_login(timeout_sec: int = 300) -> int:
         print("   如需切换账号: python3 rq_mcp.py logout 后再 login")
         return 0
 
-    try:
+    with contextlib.suppress(FileNotFoundError):
         (PROFILE / "DevToolsActivePort").unlink()
-    except FileNotFoundError:
-        pass
 
     args = [
         chrome,
@@ -390,10 +385,8 @@ def do_login(timeout_sec: int = 300) -> int:
             proc.terminate()
             proc.wait(timeout=5)
         except Exception:
-            try:
+            with contextlib.suppress(Exception):
                 proc.kill()
-            except Exception:
-                pass
 
 
 # ==========================================================================
@@ -476,17 +469,17 @@ def t_get_profile() -> dict:
 def t_list_activities(start_date: str | None = None, end_date: str | None = None,
                       sport: str | None = None, limit: int = 10) -> dict:
     sid = _sport_id(sport, default="") or None
-    rows, page, fetched = [], 1, 0
+    rows: list[dict] = []
+    page, fetched = 1, 0
     truncated = False
-    MAX_PAGES = 200          # 100 条/页 => 最多回看 2 万条
+    max_pages = 200          # 100 条/页 => 最多回看 2 万条
     while len(rows) < limit:
-        if page > MAX_PAGES:
+        if page > max_pages:
             truncated = True
             break
         d = api("User/Record/get_list", page=page, limit=100, period_type="all")
         lst = d.get("list") or []
         if not lst:
-            history_complete = True
             break
         fetched += len(lst)
         stop = False
@@ -525,30 +518,63 @@ def t_list_activities(start_date: str | None = None, end_date: str | None = None
     return compact(out)
 
 
+def _record_brief(r: dict) -> dict:
+    """一条记录的身份信息，详情里的前后记录与两次对比共用。"""
+    return {"id": r.get("id"), "标题": r.get("name"),
+            "日期": (r.get("training_at") or "")[:16]}
+
+
+def _motion_fields(d: dict) -> dict:
+    """单次记录里 summary/motion/lap_sum 的原始字段，统一取一次供多处复用。"""
+    sm, mo, ls = d.get("summary") or {}, d.get("motion") or {}, d.get("lap_sum") or {}
+    return {
+        "id": sm.get("id"), "标题": sm.get("name"),
+        "日期": (sm.get("training_at") or "")[:10],
+        "sport_id": str(sm.get("sport_id") or ""),
+        "用时_秒": sm.get("total_time"), "气温": sm.get("start_temp_c"),
+        "湿度": sm.get("start_humidity"),
+        "距离": mo.get("distance"), "平均速度": mo.get("avg_speed"),
+        "最快速度": mo.get("max_speed"), "平均心率": mo.get("avg_hr"),
+        "最大心率": mo.get("max_hr"), "步频": mo.get("avg_cadence"),
+        "步幅": mo.get("avg_step_length"), "功率": mo.get("avg_power"),
+        "爬升": mo.get("total_ascent"), "卡路里": mo.get("calorie"),
+        "负荷": mo.get("total_point"), "跑力": mo.get("runlevel"),
+        "跑力变化": mo.get("runlevel_diff"), "跑步效率": mo.get("running_efficiency"),
+        "触地": ls.get("avg_stance_time"), "垂直振幅": ls.get("avg_vertical_oscillation"),
+    }
+
+
+def _best_segments(items: list) -> list:
+    """best_time 列表 → 可读的各距离最佳段。"""
+    return [{"项目": b.get("label"), "用时": hms(b.get("sec"))}
+            for b in (items or []) if b.get("sec")]
+
+
 def t_get_activity(activity_id: str, include_streams: bool = False,
                    resolution_sec: int = 30) -> dict:
     d = api("User/Record/get_record_info", record_id=activity_id,
             coordinate_id=3, student_user_id=0, group_id=0)
-    sm, mo = d.get("summary") or {}, d.get("motion") or {}
+    sm = d.get("summary") or {}
+    f = _motion_fields(d)
     out = {
-        "id": sm.get("id"),
-        "标题": sm.get("name"),
-        "日期": (sm.get("training_at") or "")[:10],
-        "运动": SPORT.get(str(sm.get("sport_id")), sm.get("sport_id")),
-        "距离_km": km(mo.get("distance")),
-        "时长": hms(sm.get("total_time")),
-        "平均配速": pace_str(mo.get("avg_speed")),
-        "最快配速": pace_str(mo.get("max_speed")),
-        "平均心率": num(mo.get("avg_hr"), 0),
-        "最大心率": num(mo.get("max_hr"), 0),
-        "步频": num(mo.get("avg_cadence"), 0),
-        "步幅_米": num(mo.get("avg_step_length"), 2),
-        "功率": num(mo.get("avg_power"), 0),
-        "爬升_米": num(mo.get("total_ascent"), 0),
-        "卡路里": num(mo.get("calorie"), 0),
-        "训练负荷": num(mo.get("total_point"), 1),
-        "跑力": num(mo.get("runlevel"), 1),
-        "跑力变化": num(mo.get("runlevel_diff"), 1),
+        "id": f["id"],
+        "标题": f["标题"],
+        "日期": f["日期"],
+        "运动": SPORT.get(f["sport_id"], f["sport_id"]),
+        "距离_km": km(f["距离"]),
+        "时长": hms(f["用时_秒"]),
+        "平均配速": pace_str(f["平均速度"]),
+        "最快配速": pace_str(f["最快速度"]),
+        "平均心率": num(f["平均心率"], 0),
+        "最大心率": num(f["最大心率"], 0),
+        "步频": num(f["步频"], 0),
+        "步幅_米": num(f["步幅"], 2),
+        "功率": num(f["功率"], 0),
+        "爬升_米": num(f["爬升"], 0),
+        "卡路里": num(f["卡路里"], 0),
+        "训练负荷": num(f["负荷"], 1),
+        "跑力": num(f["跑力"], 1),
+        "跑力变化": num(f["跑力变化"], 1),
         "有GPS轨迹": (d.get("map") or {}).get("start_position_lat") not in (None, 360),
     }
     laps = []
@@ -571,6 +597,30 @@ def t_get_activity(activity_id: str, include_streams: bool = False,
             z["占比"] = f"{round(z['秒'] / tot * 100)}%"
     out["分段"] = laps
     out["心率区间"] = zones
+    sls = d.get("swim_length_sum") or {}
+    prev, nxt = d.get("previous") or {}, d.get("next") or {}
+    temp, hum = num(f["气温"], 0), num(f["湿度"], 0)
+    out["技术"] = {
+        "跑步效率": num(f["跑步效率"], 2),
+        "垂直振幅_厘米": num(f["垂直振幅"], 1),
+        # RQ 用 -999 表示没测到
+        "气温_C": temp if isinstance(temp, (int, float)) and -50 <= temp <= 60 else None,
+        "湿度_%": hum if isinstance(hum, (int, float)) and 0 <= hum <= 100 else None,
+    }
+    out["停顿"] = _pause_stats(d.get("trkpt") or [])
+    out["本次最佳段"] = _best_segments(d.get("best_time") or [])
+    out["前后记录"] = {
+        "上次": _record_brief(prev) if prev else None,
+        "下次": _record_brief(nxt) if nxt else None,
+    }
+    if f["sport_id"] == SPORT_ID["swim"] or d.get("swim_length"):
+        out["游泳"] = {
+            "泳姿": sls.get("swim_stroke"),
+            "SWOLF": num(sls.get("avg_swolf"), 1),
+            "平均划频": num(sls.get("avg_stroke_rate"), 1),
+            "平均划水距离_米": num(sls.get("avg_stroke_length"), 2),
+            "趟数": len(d.get("swim_length") or []),
+        }
     if include_streams:
         pts = downsample(d.get("trkpt") or [], max(1, int(resolution_sec)))
         def last(k):
@@ -720,7 +770,7 @@ def t_get_intensity(days: int = 30) -> dict:
     r1 = _range1(days)
     secs = api("User/Analytics/module_intensity_secs", student_user_id=0, group_id=0, range1=r1)
     point = api("User/Analytics/module_intensity_point", student_user_id=0, group_id=0, range1=r1)
-    out = {
+    out: dict[str, object] = {
         "区间": r1,
         "按时间": [{"区": i.get("name"), "配速口径": i.get("pace_time"),
                     "心率口径": i.get("hr_time")} for i in (secs.get("items") or [])],
@@ -728,14 +778,17 @@ def t_get_intensity(days: int = 30) -> dict:
                     "占比": f"{num(i.get('point_ratio'), 0)}%"}
                    for i in (point.get("items") or [])],
     }
+    tech: dict[str, list] = {}
     for key, label in (("cadence", "步频"), ("step_length", "步幅_米"), ("gc_time", "触地_ms")):
         try:
             r = api("User/Analytics/module_skill", student_user_id=0, group_id=0,
                     sport_id=1, skill_type=key, range1=r1)
-            out.setdefault("技术", {})[label] = [
+            tech[label] = [
                 {"区": i.get("zone"), "值": num(i.get("value"), 2)} for i in (r.get("items") or [])]
         except RQError:
             pass
+    if tech:
+        out["技术"] = tech
     return compact(out)
 
 
@@ -782,6 +835,327 @@ def t_get_calendar(month: str | None = None) -> dict:
         "负荷": num(sum((d.get("total_point") or 0) for d in days.values()), 1),
         "每天": out_days,
     })
+
+
+# ==========================================================================
+# 对比与分析（纯计算，全部基于已有的只读接口）
+# ==========================================================================
+# RQ 强度区口径：e/m/t/a/i 与心率区间 1~5 区一一对应（见 get_profile），d/r 是两端
+INTENSITY_LABEL = {"d": "恢复", "e": "强度1区", "m": "强度2区", "t": "强度3区",
+                   "a": "强度4区", "i": "强度5区", "r": "冲刺"}
+
+
+def _pace_sec(pace: str | float | None) -> float | None:
+    """配速文本（5'22" / 5:22）或数值 → 秒/公里。"""
+    if pace is None:
+        return None
+    if isinstance(pace, (int, float)):
+        return float(pace) or None
+    m = re.match(r"^\s*(\d+)\s*[':：]\s*(\d+(?:\.\d+)?)", str(pace))
+    if not m:
+        return None
+    return int(m.group(1)) * 60 + float(m.group(2))
+
+
+def _hms_sec(text: str | None) -> float | None:
+    """'1:23:45' / '23:45' / '45' → 秒。"""
+    if text is None:
+        return None
+    parts = str(text).strip().split(":")
+    if not 1 <= len(parts) <= 3:
+        return None
+    try:
+        nums = [float(p) for p in parts]
+    except ValueError:
+        return None
+    sec = 0.0
+    for n in nums:
+        sec = sec * 60 + n
+    return sec
+
+
+class PeriodWindow(NamedTuple):
+    """一个自然周/自然月的窗口。offset=0 是本周/本月，1 是上一期。"""
+    start: date
+    end: date
+    label: str
+    days: int
+
+
+def _period_window(kind: str, offset: int, today: date | None = None) -> PeriodWindow:
+    import calendar as _cal
+    today = today or date.today()
+    if kind == "week":
+        start = today - timedelta(days=today.weekday()) - timedelta(weeks=offset)
+        end = start + timedelta(days=6)
+        return PeriodWindow(start, end, f"{start:%m/%d}~{end:%m/%d}", 7)
+    total = today.year * 12 + today.month - 1 - offset
+    y, m = divmod(total, 12)
+    m += 1
+    first = date(y, m, 1)
+    last = date(y, m, _cal.monthrange(y, m)[1])
+    return PeriodWindow(first, last, f"{y}年{m:02d}月", (last - first).days + 1)
+
+
+def _period_summary(d: dict) -> dict:
+    """把 record_data_period_total 的返回压成一行可对比的摘要。"""
+    days = [p for p in (d.get("period_list") or []) if (p.get("count") or 0) > 0]
+    stable = [float(p["speed_stable"]) for p in days if p.get("speed_stable")]
+    decay = [float(p["avg_pd_ratio"]) for p in days if p.get("avg_pd_ratio")]
+    intensity = {INTENSITY_LABEL.get(x.get("key"), x.get("key")): num(x.get("sec_rate"), 1)
+                 for x in (d.get("duration_data") or []) if num(x.get("sec_rate"), 1)}
+    secs = _series_total_seconds(d.get("period_list"))
+    return {
+        "距离_km": num(d.get("total_distance"), 1) or 0,
+        "时长": hms(secs) if secs else hms((float(d.get("total_time") or 0)) * 3600),
+        "次数": d.get("total_count") or 0,
+        "负荷": num(d.get("total_point"), 1) or 0,
+        "平均配速": d.get("pace"),
+        "平均心率": num(d.get("avg_hr"), 0),
+        "爬升_米": num(d.get("total_elev_gain"), 0),
+        "训练天数": len(days),
+        "强度结构": intensity,
+        "配速波动_RQ": round(sum(stable) / len(stable), 2) if stable else None,
+        "配速衰减": round(sum(decay) / len(decay), 2) if decay else None,
+    }
+
+
+def t_compare_periods(period: str = "week", count: int = 6, sport: str = "run") -> dict:
+    kind = (period or "week").strip().lower()
+    if kind not in ("week", "month"):
+        raise RQError("period 只支持 week 或 month")
+    try:
+        count = max(2, min(int(count or 6), 52))
+    except (TypeError, ValueError):
+        raise RQError("count 需要整数") from None
+    sid = _sport_id(sport, "1")
+    ttype = 3 if kind == "week" else 2
+    today = date.today()
+    rows = []
+    for i in range(count - 1, -1, -1):
+        w = _period_window(kind, i, today)
+        d = api("User/Mydata/record_data_period_total", date=w.start.isoformat(), ttype=ttype,
+                sport_id=sid, ver=1, student_user_id=0, group_id=0)
+        s = _period_summary(d)
+        s["期"] = w.label
+        elapsed = w.days if w.end < today else max(1, min(w.days, (today - w.start).days + 1))
+        s["已过天数"] = elapsed
+        s["日均_km"] = round((s["距离_km"] or 0) / elapsed, 2)
+        rows.append(s)
+    cur, prev = rows[-1], rows[-2]
+    span_cur = _period_window(kind, 0, today).days
+    done = (rows[:-1] if cur["已过天数"] < span_cur else rows) or rows
+
+    def pct(a: float, b: float) -> float | None:
+        return round((a - b) / b * 100, 1) if b else None
+
+    pace_cur, pace_prev = _pace_sec(cur.get("平均配速")), _pace_sec(prev.get("平均配速"))
+    zones = {}
+    for z in set(cur.get("强度结构") or {}) | set(prev.get("强度结构") or {}):
+        a = (cur.get("强度结构") or {}).get(z)
+        b = (prev.get("强度结构") or {}).get(z)
+        zones[z] = {"上期": b, "本期": a, "变化_pp": (a or 0) - (b or 0)}
+    keep = ("期", "距离_km", "时长", "次数", "负荷", "平均配速", "平均心率",
+            "训练天数", "强度结构", "配速波动_RQ", "配速衰减")
+    return compact({
+        "期": "周" if kind == "week" else "月",
+        "对比": f"{prev['期']} → {cur['期']}",
+        "本期进度": f"{cur['已过天数']}/{span_cur} 天" if cur["已过天数"] < span_cur else "已结束",
+        "各期": [{k: r.get(k) for k in keep} for r in rows],
+        "变化": {
+            "距离_km": {"上期": prev["距离_km"], "本期": cur["距离_km"],
+                        "差": round(cur["距离_km"] - prev["距离_km"], 1),
+                        "变化率_%": pct(cur["距离_km"], prev["距离_km"])},
+            "负荷": {"上期": prev["负荷"], "本期": cur["负荷"],
+                     "变化率_%": pct(cur["负荷"], prev["负荷"])},
+            "日均_km": {"上期": prev["日均_km"], "本期": cur["日均_km"],
+                        "变化率_%": pct(cur["日均_km"], prev["日均_km"]),
+                        "说明": "本期未完时按已过天数折算，比总量更公平"},
+            "平均配速": {"上期": prev.get("平均配速"), "本期": cur.get("平均配速"),
+                         "差_秒": round(pace_cur - pace_prev, 0) if pace_cur and pace_prev else None,
+                         "说明": "差为正=变慢"},
+            "平均心率": {"上期": prev.get("平均心率"), "本期": cur.get("平均心率"),
+                         "差": round((cur["平均心率"] or 0) - (prev["平均心率"] or 0), 0)
+                         if cur.get("平均心率") and prev.get("平均心率") else None},
+            "训练天数": {"上期": prev["训练天数"], "本期": cur["训练天数"]},
+            "强度结构": zones,
+            "配速波动_RQ": {"上期": prev.get("配速波动_RQ"), "本期": cur.get("配速波动_RQ"),
+                            "说明": "RQ 的 speed_stable 汇总，越小越稳"},
+            "配速衰减": {"上期": prev.get("配速衰减"), "本期": cur.get("配速衰减"),
+                         "说明": "越小越好"},
+        },
+        "均值": {
+            "距离_km": round(sum(r["距离_km"] for r in done) / len(done), 1),
+            "负荷": round(sum(r["负荷"] for r in done) / len(done), 1),
+            "日均_km": round(sum(r["日均_km"] for r in done) / len(done), 2),
+            "口径": f"已结束的 {len(done)} 期平均" + ("" if len(done) == len(rows) else "（不含进行中的本期）"),
+        },
+    })
+
+
+def _activity_core(activity_id: str) -> dict:
+    return api("User/Record/get_record_info", record_id=activity_id,
+               coordinate_id=3, student_user_id=0, group_id=0)
+
+
+def _pause_stats(trkpt: list | None) -> dict:
+    pauses, pause_sec, in_pause, prev = 0, 0.0, False, None
+    for p in trkpt or []:
+        sec = p.get("sec")
+        paused = bool(p.get("is_pause"))
+        if paused and not in_pause:
+            pauses += 1
+        if paused and prev is not None and sec is not None:
+            pause_sec += max(0.0, float(sec) - float(prev))
+        in_pause = paused
+        prev = sec
+    return {"次数": pauses, "时长": hms(pause_sec) or "0:00"}
+
+
+def _stream_metrics(trkpt: list | None) -> dict:
+    """配速波动（速度变异系数）与心率漂移（有氧脱耦）。"""
+    import statistics as st
+    pts = [p for p in (trkpt or []) if not p.get("is_pause")]
+    speeds = [float(p["speed"]) for p in pts
+              if p.get("speed") and float(p["speed"]) > MIN_SPEED_KMH]
+    out: dict = {}
+    if speeds:
+        mean = st.mean(speeds)
+        out["配速波动_%"] = round(st.pstdev(speeds) / mean * 100, 1) if mean else None
+
+    def eff(chunk: list) -> float | None:
+        sp = [float(p["speed"]) for p in chunk
+              if p.get("speed") and float(p["speed"]) > MIN_SPEED_KMH]
+        hr = [float(p["heart_rate"]) for p in chunk if p.get("heart_rate")]
+        if not sp or not hr:
+            return None
+        return (sum(sp) / len(sp)) / (sum(hr) / len(hr))
+
+    half = len(pts) // 2
+    a, b = eff(pts[:half]), eff(pts[half:])
+    out["心率漂移_%"] = round((1 - b / a) * 100, 1) if a and b else None
+    out.update(_pause_stats(trkpt))
+    return compact(out)
+
+
+def _activity_metrics(d: dict) -> dict:
+    f = _motion_fields(d)
+    return {
+        "距离_km": km(f["距离"]),
+        "用时_秒": num(f["用时_秒"], 0),
+        "平均配速_秒": _pace_sec(pace_str(f["平均速度"])),
+        "平均心率": num(f["平均心率"], 0),
+        "最大心率": num(f["最大心率"], 0),
+        "步频": num(f["步频"], 0),
+        "步幅_米": num(f["步幅"], 2),
+        "触地_ms": num(f["触地"], 0),
+        "垂直振幅_厘米": num(f["垂直振幅"], 1),
+        "功率": num(f["功率"], 0),
+        "负荷": num(f["负荷"], 1),
+        "跑力": num(f["跑力"], 1),
+        "爬升_米": num(f["爬升"], 0),
+        "跑步效率": num(f["跑步效率"], 2),
+        "卡路里": num(f["卡路里"], 0),
+    }
+
+
+def t_compare_activities(activity_id: str, activity_id_b: str | None = None) -> dict:
+    if not activity_id:
+        raise RQError("需要 activity_id，可先用 list_activities 查")
+    da = _activity_core(str(activity_id))
+    sa = da.get("summary") or {}
+    if not activity_id_b:
+        sid = str(sa.get("sport_id") or "")
+        day = (sa.get("training_at") or "")[:10] or None
+        # 以本次日期为终点往回翻，而不是只看最近 50 条，老记录也能找到上一条
+        rows = t_list_activities(sport=sid or None, end_date=day, limit=30).get("记录") or []
+        idx = next((i for i, r in enumerate(rows) if str(r.get("id")) == str(activity_id)), None)
+        if idx is None or idx + 1 >= len(rows):
+            raise RQError("没找到同类型的上一条记录，请显式传 activity_id_b")
+        activity_id_b = str(rows[idx + 1]["id"])
+    db = _activity_core(str(activity_id_b))
+    sb = db.get("summary") or {}
+    ma, mb = _activity_metrics(da), _activity_metrics(db)
+    rows = []
+    for k, a in ma.items():
+        b = mb.get(k)
+        if a in (0, None) and b in (0, None):
+            continue  # 两边都没有的值不占版面
+        diff = round(a - b, 1) if isinstance(a, (int, float)) and isinstance(b, (int, float)) else None
+        rows.append({"指标": k, "本次": a, "对比": b, "差": diff})
+    laps_a, laps_b = da.get("lap") or [], db.get("lap") or []
+    lap_cmp = []
+    for i in range(min(len(laps_a), len(laps_b), 40)):
+        la, lb = laps_a[i], laps_b[i]
+        lap_cmp.append({"第": i + 1,
+                        "本次配速": pace_str(la.get("avg_speed")),
+                        "对比配速": pace_str(lb.get("avg_speed")),
+                        "本次心率": num(la.get("avg_hr"), 0),
+                        "对比心率": num(lb.get("avg_hr"), 0)})
+
+    def info(s: dict) -> dict:
+        out = _record_brief(s)
+        out["运动"] = SPORT.get(str(s.get("sport_id")), s.get("sport_id"))
+        return out
+
+    out = {
+        "本次": info(sa),
+        "对比": info(sb),
+        "指标对比": rows,
+        "本次分析": _stream_metrics(da.get("trkpt")),
+        "对比分析": _stream_metrics(db.get("trkpt")),
+        "说明": ("差 = 本次 − 对比；平均配速_秒 差为正表示更慢。"
+                 "心率漂移 = (1 − (后半程均速/后半程均心率)/(前半程均速/前半程均心率))×100，"
+                 "正值表示后半程效率下降（有氧脱耦），一般 <5% 为好；配速波动是速度变异系数，越小越稳。"),
+    }
+    if lap_cmp:
+        out["分段对比"] = lap_cmp
+    if str(sa.get("sport_id")) != str(sb.get("sport_id")):
+        out["注意"] = "两次记录运动类型不同，部分指标不宜直接比较"
+    return compact(out)
+
+
+def t_get_pb_progress(months: int = 36, sport: str = "run") -> dict:
+    try:
+        months = max(1, min(int(months or 36), 120))
+    except (TypeError, ValueError):
+        raise RQError("months 需要整数") from None
+    sid = _sport_id(sport, "1")
+    today = date.today()
+    best: dict[str, dict] = {}
+    timeline: dict[str, list] = {}
+    for i in range(months - 1, -1, -1):
+        anchor = _period_window("month", i, today).start
+        d = api("User/Mydata/record_data_period_total", date=anchor.strftime("%Y-%m"),
+                ttype=2, sport_id=sid, ver=1, student_user_id=0, group_id=0)
+        for b in d.get("best_record") or []:
+            name = (b.get("best_name") or "").replace("最佳成绩", "").strip()
+            sec = _hms_sec(b.get("best_time"))
+            if not name or sec is None or not re.search(r"公里|马拉松", name):
+                continue  # 只要距离类 PB（排除「单次训练最长时间」这类越大越好的项）
+            cur = best.get(name)
+            if cur is None or sec < cur["_sec"]:
+                gain = round(cur["_sec"] - sec, 0) if cur else None
+                best[name] = {"_sec": sec, "最好成绩": b.get("best_time"),
+                              "日期": b.get("best_day")}
+                timeline.setdefault(name, []).append(
+                    {"日期": b.get("best_day"), "成绩": b.get("best_time"), "提升_秒": gain})
+    order = ["1公里", "1.6公里", "3公里", "5公里", "10公里", "半程马拉松", "全程马拉松"]
+
+    def rank(name: str) -> int:
+        return next((i for i, o in enumerate(order) if o in name), 99)
+
+    items = [{"项目": name, "最好成绩": b["最好成绩"], "日期": b["日期"],
+              "刷新次数": len(timeline.get(name) or []),
+              "提升": (timeline.get(name) or [])[-12:]}
+             for name, b in sorted(best.items(), key=lambda kv: rank(kv[0]))]
+    return compact({
+        "扫描月数": months,
+        "起始月": _period_window("month", months - 1, today).label,
+        "项目": items,
+        "说明": "按月最佳成绩累计取最小值得到 PB 演进，粒度为月；提升_秒为该次刷新较上一个 PB 的秒数",
+    })
+
 
 # ==========================================================================
 # 图表渲染（Pillow，无浏览器依赖，可直接作为图片返回给 agent）
@@ -841,7 +1215,7 @@ def _font(size: int, bold: bool = False):
     if key in _FONTS:
         return _FONTS[key]
     path = _find_font(bold)
-    f = None
+    f: ImageFont.FreeTypeFont | ImageFont.ImageFont | None = None
     if path:
         try:
             f = ImageFont.truetype(path, size)
@@ -898,13 +1272,14 @@ def _stat_cards(d, x0, x1, y, items, h=126):
 
 
 def _chart_activity(activity_id: str) -> bytes:
-    from PIL import Image, ImageDraw
     import io
+
+    from PIL import Image, ImageDraw
 
     d0 = api("User/Record/get_record_info", record_id=activity_id,
              coordinate_id=3, student_user_id=0, group_id=0)
     sm, mo = d0.get("summary") or {}, d0.get("motion") or {}
-    laps = []
+    laps: list[dict] = []
     for lp in d0.get("lap") or []:
         dist = float(lp.get("total_distance") or 0)
         t = float(lp.get("total_timer_time") or 0)
@@ -916,8 +1291,8 @@ def _chart_activity(activity_id: str) -> bytes:
     if not laps:
         raise RQError("这条记录没有可用分段数据")
 
-    W, H = 2000, 1220
-    im = Image.new("RGB", (W, H), BG)
+    img_w, img_h = 2000, 1220
+    im = Image.new("RGB", (img_w, img_h), BG)
     d = ImageDraw.Draw(im)
 
     title = sm.get("name") or "训练"
@@ -931,61 +1306,61 @@ def _chart_activity(activity_id: str) -> bytes:
            font=_font(25), fill=MUTED, anchor="la")
     d.text((96, 208), "每公里配速与心率", font=_font(30, True), fill=INK, anchor="la")
 
-    X0, X1 = 236, 1904
-    TOP, BASE = 296, 790
-    PH = BASE - TOP
-    mx_p = max(l["pace"] for l in laps)
-    mn_p = min(l["pace"] for l in laps)
-    pLo, pHi = mx_p + 45, mn_p - 25          # 慢 -> 快
+    x0, x1 = 236, 1904
+    top, base = 296, 790
+    ph = base - top
+    mx_p = max(lap["pace"] for lap in laps)
+    mn_p = min(lap["pace"] for lap in laps)
+    plo, phi = mx_p + 45, mn_p - 25          # 慢 -> 快
 
     # 左侧配速刻度
     for i in range(5):
-        y = BASE - PH * i / 4
-        pace_at = pLo - (i / 4) * (pLo - pHi)
-        d.line([(X0, y), (X1, y)], fill=HAIR, width=2)
-        d.text((X0 - 24, y), _pace_txt(pace_at), font=_font(22), fill=FAINT, anchor="rm")
+        y = base - ph * i / 4
+        pace_at = plo - (i / 4) * (plo - phi)
+        d.line([(x0, y), (x1, y)], fill=HAIR, width=2)
+        d.text((x0 - 24, y), _pace_txt(pace_at), font=_font(22), fill=FAINT, anchor="rm")
 
     n = len(laps)
-    slot = (X1 - X0) / n
+    slot = (x1 - x0) / n
     bw = min(88, slot * 0.52)
-    for i, l in enumerate(laps):
-        cx = X0 + slot * i + slot / 2
-        h = PH * (pLo - l["pace"]) / (pLo - pHi)
-        y = BASE - h
-        fast = l["pace"] <= mn_p + 0.5
-        d.rounded_rectangle([cx - bw / 2, y, cx + bw / 2, BASE], radius=14,
+    for i, lap in enumerate(laps):
+        cx = x0 + slot * i + slot / 2
+        h = ph * (plo - lap["pace"]) / (plo - phi)
+        y = base - h
+        fast = lap["pace"] <= mn_p + 0.5
+        d.rounded_rectangle([cx - bw / 2, y, cx + bw / 2, base], radius=14,
                             fill=GREEN_DK if fast else GREEN)
-        d.text((cx, y - 18), _pace_txt(l["pace"]), font=_font(27, True), fill=INK, anchor="ms")
-        d.text((cx, BASE + 30), f"{l['km']} km", font=_font(23), fill=MUTED, anchor="ma")
+        d.text((cx, y - 18), _pace_txt(lap["pace"]), font=_font(27, True), fill=INK, anchor="ms")
+        d.text((cx, base + 30), f"{lap['km']} km", font=_font(23), fill=MUTED, anchor="ma")
 
     # 心率曲线
     hpts = []
-    for i, l in enumerate(laps):
-        cx = X0 + slot * i + slot / 2
-        y = BASE - PH * (l["hr"] - 105) / 82
-        hpts.append((cx, max(TOP - 10, min(BASE, y)), l["hr"]))
+    for i, lap in enumerate(laps):
+        cx = x0 + slot * i + slot / 2
+        y = base - ph * (lap["hr"] - 105) / 82
+        hpts.append((cx, max(top - 10, min(base, y)), lap["hr"]))
     d.line([(x, y) for x, y, _ in hpts], fill=ORANGE, width=5, joint="curve")
-    for cx, y, hr in hpts:
+    for cx, y, _hr in hpts:
         d.ellipse([cx - 8, y - 8, cx + 8, y + 8], fill=BG, outline=ORANGE, width=4)
     # 右侧心率刻度
     for hr_t in (110, 130, 150, 170):
-        y = BASE - PH * (hr_t - 105) / 82
-        if TOP - 30 <= y <= BASE + 6:
-            d.text((X1 + 20, y), str(hr_t), font=_font(21), fill=ORANGE, anchor="lm")
+        y = base - ph * (hr_t - 105) / 82
+        if top - 30 <= y <= base + 6:
+            d.text((x1 + 20, y), str(hr_t), font=_font(21), fill=ORANGE, anchor="lm")
 
     # 步频虚线
     cpts = []
-    for i, l in enumerate(laps):
-        cx = X0 + slot * i + slot / 2
-        y = BASE - PH * (l["cad"] - 150) / 64
-        cpts.append((cx, max(TOP - 10, min(BASE, y))))
-    for a, b in zip(cpts, cpts[1:]):
+    for i, lap in enumerate(laps):
+        cx = x0 + slot * i + slot / 2
+        y = base - ph * (lap["cad"] - 150) / 64
+        cpts.append((cx, max(top - 10, min(base, y))))
+    for a, b in zip(cpts, cpts[1:], strict=False):
         _dashed(d, a, b, GRAYLN, width=3)
     for cx, y in cpts:
         d.ellipse([cx - 5, y - 5, cx + 5, y + 5], fill=GRAYLN)
 
     # 图例
-    lx = 96
+    lx: float = 96
     for color, label in ((GREEN, "配速（柱）"), (ORANGE, "心率 bpm"), (GRAYLN, "步频 spm")):
         d.rounded_rectangle([lx, 856, lx + 26, 864], radius=4, fill=color)
         d.text((lx + 36, 860), label, font=_font(22), fill=MUTED, anchor="lm")
@@ -1001,7 +1376,7 @@ def _chart_activity(activity_id: str) -> bytes:
     d.text((96, ty - 46), "心率区间分布", font=_font(26, True), fill=INK, anchor="la")
     bx = 96
     for lab, v, color in segs:
-        w = (X1 - 96) * v / total_sec
+        w = (x1 - 96) * v / total_sec
         d.rounded_rectangle([bx, ty, bx + max(3, w), ty + 44], radius=9, fill=color)
         if w > 170:
             d.text((bx + 18, ty + 22), f"{lab} {round(v / total_sec * 100)}%",
@@ -1010,7 +1385,7 @@ def _chart_activity(activity_id: str) -> bytes:
         bx += w
 
     rl = mo.get("runlevel")
-    _stat_cards(d, 96, X1, 1044, [
+    _stat_cards(d, 96, x1, 1044, [
         ("训练负荷", f"{float(mo.get('total_point') or 0):.1f}", "", INK),
         ("即时跑力", f"{float(rl):.1f}" if rl else "—", "", INK),
         ("平均步频", f"{int(float(mo.get('avg_cadence') or 0))}", "spm", INK),
@@ -1055,8 +1430,9 @@ def _incomplete_note(hit_cap, oldest, target_start) -> str:
 
 
 def _chart_volume(weeks: int = 10, sport: str = "run") -> bytes:
-    from PIL import Image, ImageDraw
     import io
+
+    from PIL import Image, ImageDraw
 
     sid = _sport_id(sport, "1")
     weeks = int(weeks)
@@ -1069,9 +1445,9 @@ def _chart_volume(weeks: int = 10, sport: str = "run") -> bytes:
     target_start = curw - timedelta(weeks=weeks - 1)
 
     rows, page, oldest, hit_cap, history_complete = [], 1, None, False, False
-    MAX_PAGES = 200                      # 100 条/页 => 最多回看 2 万条
+    max_pages = 200                      # 100 条/页 => 最多回看 2 万条
     while True:
-        if page > MAX_PAGES:
+        if page > max_pages:
             hit_cap = True
             break
         d = api("User/Record/get_list", page=page, limit=100, period_type="all")
@@ -1104,34 +1480,34 @@ def _chart_volume(weeks: int = 10, sport: str = "run") -> bytes:
     # 本月累计单独走周期接口；失败时不会拿部分数据冒充整月
     month_km, month_note = _month_total_km(today, sid, rows, oldest, history_complete)
 
-    W, H = 2000, 1180
-    im = Image.new("RGB", (W, H), BG)
+    img_w, img_h = 2000, 1180
+    im = Image.new("RGB", (img_w, img_h), BG)
     d = ImageDraw.Draw(im)
     d.text((96, 76), f"{date.today().month} 月跑量", font=_font(48, True), fill=INK, anchor="la")
     d.text((96, 144), f"近 {len(bars)} 周 · 单位 km · 每周一起算", font=_font(25), fill=MUTED, anchor="la")
 
-    X0, X1 = 190, 1904
-    BASE, TOP = 860, 300
-    PH = BASE - TOP
+    x0, x1 = 190, 1904
+    axis_base, top = 860, 300
+    ph = axis_base - top
     mx = max(b["km"] for b in bars) or 1
     for i in range(5):
-        y = BASE - PH * i / 4
-        d.line([(X0, y), (X1, y)], fill=HAIR, width=2)
-        d.text((X0 - 22, y), f"{mx*i/4:.0f}", font=_font(22), fill=FAINT, anchor="rm")
+        y = axis_base - ph * i / 4
+        d.line([(x0, y), (x1, y)], fill=HAIR, width=2)
+        d.text((x0 - 22, y), f"{mx*i/4:.0f}", font=_font(22), fill=FAINT, anchor="rm")
 
     n = len(bars)
-    slot = (X1 - X0) / n
+    slot = (x1 - x0) / n
     bw = min(96, slot * 0.52)
     for i, b in enumerate(bars):
-        cx = X0 + slot * i + slot / 2
-        h = max(6, PH * b["km"] / mx)
-        y = BASE - h
-        d.rounded_rectangle([cx - bw / 2, y, cx + bw / 2, BASE], radius=14,
+        cx = x0 + slot * i + slot / 2
+        h = max(6, ph * b["km"] / mx)
+        y = axis_base - h
+        d.rounded_rectangle([cx - bw / 2, y, cx + bw / 2, axis_base], radius=14,
                             fill=GREEN_DK if b["cur"] else GREEN)
         d.text((cx, y - 18), f"{b['km']:g}", font=_font(26, True), fill=INK, anchor="ms")
-        d.text((cx, BASE + 34), b["label"], font=_font(23, True) if b["cur"] else _font(23),
+        d.text((cx, axis_base + 34), b["label"], font=_font(23, True) if b["cur"] else _font(23),
                fill=INK if b["cur"] else MUTED, anchor="ma")
-        d.text((cx, BASE + 66), "本周" if b["cur"] else f"{b['n']}次",
+        d.text((cx, axis_base + 66), "本周" if b["cur"] else f"{b['n']}次",
                font=_font(21), fill=GREEN if b["cur"] else FAINT, anchor="ma")
 
     if note:
@@ -1139,8 +1515,8 @@ def _chart_volume(weeks: int = 10, sport: str = "run") -> bytes:
 
     total_km = sum(b["km"] for b in bars)
     avg = total_km / max(1, len(bars))
-    _stat_cards(d, 96, X1, 1000, [
-        ("近 %d 周总量" % len(bars), f"{total_km:.0f}", "km", INK),
+    _stat_cards(d, 96, x1, 1000, [
+        (f"近 {len(bars)} 周总量", f"{total_km:.0f}", "km", INK),
         ("周均", f"{avg:.1f}", "km", INK),
         ("本月累计", f"{month_km:.1f}" if month_km is not None else "—",
          "km" if month_km is not None else month_note,
@@ -1163,13 +1539,14 @@ def _out(obj) -> str:
 def _guard(fn):
     """把内部异常翻译成对 agent 有意义的错误信息。"""
     import functools
+
     from mcp.server.mcpserver.tools.base import ToolError
 
     @functools.wraps(fn)
     def wrapper(*a, **kw):
         try:
             return fn(*a, **kw)
-        except AuthRequired as e:
+        except AuthRequiredError as e:
             raise ToolError(str(e)) from e
         except RQError as e:
             raise ToolError(f"RQrun 接口错误：{e}") from e
@@ -1180,8 +1557,8 @@ def build_server():
     from mcp.server.mcpserver import MCPServer
 
     mcp = MCPServer(
-        "rqrun",
-        version="0.1.0",
+        "rqrun_mcp",
+        version="0.1.1",
         instructions=(
             "RQrun（rq.run）训练数据分析。先用 list_activities 找记录 id，"
             "再用 get_activity 取单次详情；长期趋势用 get_training_status / get_runlevel / get_intensity。"
@@ -1242,20 +1619,40 @@ def build_server():
     def get_calendar(month: str | None = None) -> str:
         return _out(t_get_calendar(month))
 
+    @mcp.tool(description=(
+        "周/月对比：最近 N 期（period='week' 或 'month'）的距离、负荷、配速、心率、"
+        "强度结构、配速稳定性逐期列出，并给出本期 vs 上期的变化率和日均折算。"
+        "问「这周比上周怎么样」「最近几个月跑量趋势」时用它，一次拿到对比数据。"))
+    @_guard
+    def compare_periods(period: str = "week", count: int = 6, sport: str = "run") -> str:
+        return _out(t_compare_periods(period, count, sport))
+
+    @mcp.tool(description=(
+        "两次训练对比：指标并排（距离/配速/心率/步频/步幅/触地/垂直振幅/功率/负荷/跑力）、"
+        "逐公里分段对比，以及配速波动、心率漂移、停顿。"
+        "activity_id_b 省略时自动找上一条同类型记录。"))
+    @_guard
+    def compare_activities(activity_id: str, activity_id_b: str | None = None) -> str:
+        return _out(t_compare_activities(activity_id, activity_id_b))
+
+    @mcp.tool(description=(
+        "PB 演进：按月最佳成绩累计取最小值，给出各距离当前 PB、达成日期和历次刷新。"
+        "months 控制回扫月数（默认 36）。"))
+    @_guard
+    def get_pb_progress(months: int = 36, sport: str = "run") -> str:
+        return _out(t_get_pb_progress(months, sport))
+
     @mcp.tool(name="login", description=(
         "打开 RQrun 登录窗口。用户说「登录 RQrun」，或任何工具返回未登录时调用。"
         "会弹出一个独立的浏览器窗口，用户在窗口里正常登录（密码/短信/微信扫码均可），"
         "登录成功后自动保存凭据，约 30 天免登。"))
     @_guard
     def login() -> str:
-        import contextlib
         ck = load_cookie()
         if ck and _cookie_valid(ck):
             exp = ""
-            try:
+            with contextlib.suppress(Exception):
                 exp = json.loads(SESSION.read_text()).get("approx_expires") or ""
-            except Exception:
-                pass
             return json.dumps({"ok": True, "already": True,
                                "message": f"已是登录状态，无需重新登录（约可用至 {exp}）"},
                               ensure_ascii=False)
@@ -1297,11 +1694,9 @@ def cmd_status() -> int:
         return 1
     ok = _cookie_valid(ck)
     meta = {}
-    try:
+    with contextlib.suppress(Exception):
         meta = json.loads(SESSION.read_text())
-    except Exception:
-        pass
-    print(("✅ 登录有效" if ok else "⚠️  凭据存在但已失效"))
+    print("✅ 登录有效" if ok else "⚠️  凭据存在但已失效")
     print(f"   保存于: {meta.get('saved_at')}   预计到期: {meta.get('approx_expires')}")
     print(f"   凭据文件: {SESSION} (权限 {oct(SESSION.stat().st_mode)[-3:]})")
     if ok:
@@ -1340,7 +1735,7 @@ def main(argv: list[str] | None = None) -> int:
             args = {}
             if "--args" in argv:
                 args = json.loads(argv[argv.index("--args") + 1])
-            fn = {
+            tools_map: dict[str, Callable[..., dict]] = {
                 "get_profile": t_get_profile,
                 "list_activities": t_list_activities,
                 "get_activity": t_get_activity,
@@ -1349,7 +1744,11 @@ def main(argv: list[str] | None = None) -> int:
                 "get_runlevel": t_get_runlevel,
                 "get_intensity": t_get_intensity,
                 "get_calendar": t_get_calendar,
-            }.get(tool)
+                "compare_periods": t_compare_periods,
+                "compare_activities": t_compare_activities,
+                "get_pb_progress": t_get_pb_progress,
+            }
+            fn = tools_map.get(tool)
             if not fn:
                 print(f"未知工具: {tool}")
                 return 1
@@ -1360,7 +1759,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         print(__doc__)
         return 1
-    except AuthRequired as e:
+    except AuthRequiredError as e:
         print(f"❌ {e}")
         return 2
     except RQError as e:
